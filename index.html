@@ -6978,6 +6978,51 @@ else __bootTail();
       const Elm = {
         enabled: false,
         _pool: [], _live: new Set(), MAXLIVE: 12,
+        _primed: false, _primeOk: 0, _pendingRetry: [],
+        // মোবাইল আনলক: জেসচারের ভেতরে পুলের element-গুলোকে নীরব
+        // ক্লিপ চালিয়ে "আনলক" করে রাখা — নইলে অনেক ফোনে গেম-ইভেন্ট
+        // থেকে (জেসচার ছাড়া) ডাকা play() autoplay নীতিতে
+        // NotAllowedError খেয়ে নীরবে মরে যেত, আর মিডিয়া পথ
+        // localStorage-এ স্থায়ী বলে প্রতি বারই শব্দহীন থাকত।
+        prime() {
+          if (this._primed && this._primeOk > 0) return;
+          this._primed = true;
+          const SILENT = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
+          const need = Math.max(0, 8 - this._pool.length);
+          for (let i = 0; i < need; i++) {
+            const el = new Audio();
+            el.preload = "auto"; el.playsInline = true; el.muted = true;
+            el.src = SILENT;
+            const done = (ok) => {
+              if (ok) this._primeOk++;
+              try { el.pause(); el.removeAttribute("src"); el.load(); } catch (e) {}
+              el.muted = false;
+              if (this._pool.length < 8) this._pool.push(el);
+            };
+            try {
+              const pr = el.play();
+              if (pr && pr.then) pr.then(() => done(true), () => done(false));
+              else done(true);
+            } catch (e) { done(false); }
+          }
+        },
+        // autoplay-ব্লকে আটকে থাকা শব্দ পরের জেসচারে আবার চেষ্টা
+        retryPending() {
+          if (!this._pendingRetry.length) return;
+          const q = this._pendingRetry; this._pendingRetry = [];
+          for (const rec of q) if (!rec.dead && this._live.has(rec)) this._tryPlay(rec);
+        },
+        _tryPlay(rec) {
+          try {
+            const pr = rec.el.play();
+            if (pr && pr.catch) pr.catch((err) => {
+              if (!rec.dead && err && err.name === "NotAllowedError" && !rec._retried) {
+                rec._retried = true;
+                this._pendingRetry.push(rec); // পরের ছোঁয়ায় বাজবে — নীরবে হারাবে না
+              }
+            });
+          } catch (e) {}
+        },
         _vol(rec) {
           if (Snd.muted) return 0;
           let v = rec.baseVol;
@@ -6993,14 +7038,15 @@ else __bootTail();
             if (this._live.size >= this.MAXLIVE) return null;
             el = new Audio(); el.preload = "auto";
           }
-          const rec = { el: el, baseVol: opt.vol == null ? 0.85 : opt.vol, kind: opt.kind || "sfx", loop: !!opt.loop, onend: opt.onend || null, dead: false };
+          const rec = { el: el, baseVol: opt.vol == null ? 0.85 : opt.vol, kind: opt.kind || "sfx", loop: !!opt.loop, onend: opt.onend || null, dead: false, _retried: false };
+          el.playsInline = true; el.muted = false;
           el.loop = rec.loop;
           el.onended = () => { if (!rec.loop) this._finish(rec); };
           el.onerror = () => { this._finish(rec); };
           try { el.volume = this._vol(rec); } catch (e) {}
           el.src = src;
           this._live.add(rec);
-          try { const p = el.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+          this._tryPlay(rec);
           return rec;
         },
         _finish(rec) {
@@ -7020,7 +7066,7 @@ else __bootTail();
           rec.dead = true; this._live.delete(rec); rec.onend = null;
           this._recycle(rec);
         },
-        stopAll() { for (const r of [...this._live]) this.stop(r); },
+        stopAll() { this._pendingRetry = []; for (const r of [...this._live]) this.stop(r); },
         setBase(rec, v) { if (!rec || rec.dead) return; rec.baseVol = v; try { rec.el.volume = this._vol(rec); } catch (e) {} },
         refreshVolumes() { for (const r of this._live) { try { r.el.volume = this._vol(r); } catch (e) {} } }
       };
@@ -7038,7 +7084,7 @@ else __bootTail();
         hornNodes: null, lastHornEnd: -1e9,
         sirenOsc: null, sirenGain: null, sirenTimer: null, sirenHigh: false, sirenClipOn: false,
         jumpFlip: false,
-        _gestureSeq: 0, _unlockGesture: 0, _bornAt: 0, _gen: 0,
+        _gestureSeq: 0, _unlockGesture: 0, _bornAt: 0, _gen: 0, _silentGen: 0,
         _recreated: false, _ctxWasRunning: false, // AudioAuto-র হিসাব: এই context-টা recreate-এর ফসল কিনা (রায় ক), আর এই context কখনো running হয়েছিল কিনা (relapse/রায় খ) // জেসচার-ভিত্তিক আনলক হিসাব: শেষ resume কোন জেসচারে এই context-এই চেষ্টা হয়েছে, context-এর জন্ম-সময়, আর এটা মোট কত নম্বর context (নিচে init/_create; জেসচার গোনে নিচের capture হুক)
 
         init() {
@@ -7047,7 +7093,7 @@ else __bootTail();
             if (this.ctx) this._unlockGesture = this._gestureSeq; // এই জেসচারেই তৈরি — শেষ পর্যন্ত running না হলে পরের জেসচারে বদলির হিসাব এখান থেকেই শুরু
             return;
           }
-          if (this.ctx.state === "running") { this._unlockGesture = 0; this._recreated = false; this._ctxWasRunning = true; return; }
+          if (this.ctx.state === "running") { this._unlockGesture = 0; this._recreated = false; this._ctxWasRunning = true; this._silentUnlock(); return; }
           // suspended-ই হোক বা interrupted (iOS-এ কল/Siri-র পর এই state-ই
           // আসে) — running ছাড়া যেকোনো state-এই জাগানোর চেষ্টা, এখনই,
           // এই জেসচারের ভেতরে synchronously। আগে শুধু "suspended" দেখা
@@ -7102,6 +7148,7 @@ else __bootTail();
           this.startWind();
           // তৈরি-মুহূর্তে suspended/interrupted থাকলে একই gesture-এর ভেতরেই জাগিয়ে দাও
           if (c.state !== "running") { try { const p = c.resume(); if (p && p.catch) p.catch(() => {}); } catch (e) {} }
+          this._silentUnlock();
         },
         /* মৃত context বদলি: পুরনো context-এর চলমান node থামিয়ে context
            বন্ধ করে একদম নতুন context-এ পুরো অডিও-গ্রাফ আবার বাঁধা হয়।
@@ -7122,6 +7169,18 @@ else __bootTail();
           if (old) { try { const p = old.close(); if (p && p.catch) p.catch(() => {}); } catch (e) {} }
           this._create();
           this._recreated = true; // এই context-টাই recreate-এর ফসল — এরপরও জেসচারে running না হলে রায় (ক) জ্বলবে
+        },
+        // iOS/কিছু Android-এ জেসচারের ভেতরে একটা নীরব buffer চালালেই
+        // context সত্যিকারভাবে আনলক হয় (শুধু resume যথেষ্ট নয়)।
+        _silentUnlock() {
+          if (!this.ctx || this._silentGen === this._gen) return;
+          this._silentGen = this._gen;
+          try {
+            const src = this.ctx.createBufferSource();
+            src.buffer = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
+            src.connect(this.ctx.destination);
+            src.start(0);
+          } catch (e) {}
         },
         now() { return this.ctx ? this.ctx.currentTime : 0; },
         // ক্যাটাগরি cooldown গেট: ms-এর মধ্যে একই শব্দ আবার বাজবে না
@@ -7294,10 +7353,22 @@ else __bootTail();
          করে; context বদলালে _recreate পুরো গ্রাফটাই নতুনটায় আবার বাঁধে।
          touchstart-এ জেসচার-গণনা শুধু PointerEvent-হীন পুরনো WebView-তে
          (আধুনিক ব্রাউজারে একই ছোঁয়ায় pointerdown-ই গোনে, দ্বিগুণ নয়)। */
-      document.addEventListener("pointerdown", () => { Snd._gestureSeq++; try { Snd.init(); } catch (e) {} }, true);
-      document.addEventListener("touchstart", () => { if (!window.PointerEvent) Snd._gestureSeq++; try { Snd.init(); } catch (e) {} }, { capture: true, passive: true });
-      document.addEventListener("keydown", (e) => { if (!e.repeat) Snd._gestureSeq++; try { Snd.init(); } catch (e) {} }, true);
-      document.addEventListener("click", () => { try { Snd.init(); } catch (e) {} }, true);
+      const _audioGesture = () => {
+        try { Snd.init(); } catch (e) {}
+        try { Elm.prime(); Elm.retryPending(); } catch (e) {}
+      };
+      document.addEventListener("pointerdown", () => { Snd._gestureSeq++; _audioGesture(); }, true);
+      document.addEventListener("touchstart", () => { if (!window.PointerEvent) Snd._gestureSeq++; _audioGesture(); }, { capture: true, passive: true });
+      // iOS Safari-তে অডিও আনলক হয় touchend/click-এ, pointerdown-এ নয়
+      document.addEventListener("touchend", () => { _audioGesture(); }, { capture: true, passive: true });
+      document.addEventListener("keydown", (e) => { if (!e.repeat) Snd._gestureSeq++; _audioGesture(); }, true);
+      document.addEventListener("click", () => { _audioGesture(); }, true);
+      // ট্যাব/কল থেকে ফিরলে interrupted/suspended context জাগাও
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") { try { Snd.init(); } catch (e) {} }
+      });
+      window.addEventListener("pageshow", () => { try { Snd.init(); } catch (e) {} });
+      window.addEventListener("focus", () => { try { Snd.init(); } catch (e) {} });
 
       /* চলমান গলা (Clip + Orig + TTS) যেকোনো একটা থাকলেই speech-duck চালু;
          সব গলা থামলে তবেই ছাড়ে। প্রতিটা প্লেয়ারের onended/stop এখানেই আসে। */
